@@ -1,0 +1,143 @@
+<template>
+	<view class="container">
+		<view class="header">
+			<text class="title">uni-app x WebView 通信测试 {{str}}</text>
+			<text class="tip">H5 可调用相册/相机，选图后回传给 H5 展示</text>
+		</view>
+		<view style="flex: 1;">
+			<web-view id="myWebView" :style="{width: '100%',height: '100%'}" :src="webviewSrc" @message="onMessage" @load="onLoad" class="webview"></web-view>
+		</view>
+		
+	</view>
+</template>
+
+<script setup lang="uts">
+	
+	const webviewSrc = ref('https://192.168.18.3:8088/#/webview-bridge-test')
+	
+	let webviewContext : WebViewContext | null = null
+	const currentInstance = getCurrentInstance()
+	let str = ref('init')
+	onReady(() => {
+		webviewContext = uni.createWebViewContext('myWebView', currentInstance!.proxy!)
+		str.value = 'onReady'
+	})
+
+	const onLoad = (e : UniWebViewLoadEvent) => {
+		console.log('webview loaded', e.detail.src)
+		str.value = 'onLoad'
+	}
+
+	const sendToH5 = (callbackId : string, payload : UTSJSONObject) => {
+		if (webviewContext == null) {
+			console.log('webviewContext is null')
+			return
+		}
+		const jsonStr = JSON.stringify(payload)
+		const js = `window.__onAppCallback && window.__onAppCallback('${callbackId}', ${jsonStr})`
+		webviewContext!.evalJS(js)
+	}
+
+	const readFileAsBase64 = (filePath : string, callbackId : string) => {
+		uni.getFileSystemManager().readFile({
+			filePath: filePath,
+			encoding: 'base64',
+			success: (res : ReadFileSuccessResult) => {
+				const base64Data = res.data as string
+				const dataUrl = 'data:image/jpeg;base64,' + base64Data
+				const payload : UTSJSONObject = {}
+				payload['success'] = true
+				payload['dataUrl'] = dataUrl
+				payload['tempFilePath'] = filePath
+				sendToH5(callbackId, payload)
+			},
+			fail: (err : FileSystemManagerFail) => {
+				const payload : UTSJSONObject = {}
+				payload['success'] = false
+				payload['errMsg'] = err.errMsg
+				sendToH5(callbackId, payload)
+			}
+		})
+	}
+
+	const handleChooseImage = (sourceType : string, callbackId : string) => {
+		const sourceArr : Array<string> = []
+		if (sourceType == 'camera') {
+			sourceArr.push('camera')
+		} else if (sourceType == 'album') {
+			sourceArr.push('album')
+		} else {
+			sourceArr.push('album')
+			sourceArr.push('camera')
+		}
+		uni.chooseImage({
+			count: 1,
+			sourceType: sourceArr,
+			success: (res : ChooseImageSuccess) => {
+				const tempPath = res.tempFilePaths[0]
+				readFileAsBase64(tempPath, callbackId)
+			},
+			fail: (err : ChooseImageFail) => {
+				const payload : UTSJSONObject = {}
+				payload['success'] = false
+				payload['errMsg'] = err.errMsg
+				sendToH5(callbackId, payload)
+			}
+		})
+	}
+
+	const onMessage = (e : UniWebViewMessageEvent) => {
+		console.log('onMessage',e)
+		const dataArr = e.detail.data
+		for (let i = 0; i < dataArr.length; i++) {
+			const item = dataArr[i]
+			const action = item.getString('action')
+			const callbackId = item.getString('callbackId')
+			if (action == null || callbackId == null) {
+				continue
+			}
+			if (action == 'chooseImage') {
+				let sourceType = 'album'
+				const st = item.getString('sourceType')
+				if (st != null) {
+					sourceType = st
+				}
+				handleChooseImage(sourceType, callbackId)
+			} else if (action == 'getEnv') {
+				const payload : UTSJSONObject = {}
+				payload['env'] = 'uni-app-x'
+				payload['platform'] = 'app'
+				sendToH5(callbackId, payload)
+			}
+		}
+	}
+</script>
+
+<style>
+	.container {
+		flex: 1;
+		flex-direction: column;
+		display: flex;
+	}
+
+	.header {
+		padding: 12px;
+		background-color: #f8f8f8;
+		flex: 1;
+	}
+
+	.title {
+		font-size: 16px;
+		font-weight: bold;
+	}
+
+	.tip {
+		font-size: 12px;
+		color: #999;
+		margin-top: 4px;
+	}
+
+	.webview {
+		flex: 1;
+	}
+</style>
