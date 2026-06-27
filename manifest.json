@@ -42,7 +42,17 @@
 	},
 	"app-android": {
 		"distribute": {
-			"modules": {},
+			"modules": {
+				"uni-web-view": {},
+				"uni-fileSystemManager": {},
+				"uni-prompt": {},
+				"uni-exit": {},
+				"uni-media": {},
+				"uni-location": {
+					"system": {}
+				},
+				"uni-barcode-scanning": {}
+			},
 			"icons": {
 				"hdpi": "",
 				"xhdpi": "",
@@ -59,6 +69,19 @@
 			"modules": {},
 			"icons": {},
 			"splashScreens": {}
+		}
+	},
+	"web": {
+		"router": {
+			"mode": ""
+		}
+	},
+	"app-harmony": {
+		"distribute": {
+			"deviceTypes": [
+				"phone",
+				"tablet"
+			]
 		}
 	}
 }
