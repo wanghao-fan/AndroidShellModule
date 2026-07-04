@@ -1,0 +1,22 @@
+{
+	"id": "app-res-webview",
+	"displayName": "AppRes WebView",
+	"version": "1.0.0",
+	"description": "自定义 WebView 组件，拦截 http://app-res/ 请求映射到本地 USER_DATA_PATH 文件流，H5 侧零跨域访问本地资源",
+	"uni_modules": {
+		"dependencies": [],
+		"encrypt": [],
+		"platforms": {
+			"cloud": {
+				"tcb": "y",
+				"aliyun": "y"
+			},
+			"client": {
+				"App": {
+					"app-android": "u",
+					"app-ios": "n"
+				}
+			}
+		}
+	}
+}

@@ -1,0 +1,8 @@
+// utssdk/index.uts — 跨平台入口
+
+export { AppResWebViewOptions, AppResMessageEvent, AppResWebViewEvent, AppResWebViewController } from './interface.uts'
+
+// Android 平台 API（非 Android 平台这些函数不会生效但不会报错）
+// #ifdef APP-ANDROID
+export { getUserDataPath, createAppResWebView, evalWebViewJS, evalAppResJS, handleWebViewActivityResult } from './app-android/index.uts'
+// #endif

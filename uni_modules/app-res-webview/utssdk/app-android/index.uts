@@ -1,0 +1,371 @@
+// utssdk/app-android/index.uts
+//
+// AppRes WebView 插件 — Android 实现
+// 拦截 http://app-res/ 请求，映射到本地 USER_DATA_PATH 文件流
+// H5 侧可零跨域 fetch('http://app-res/tmp/xxx.jpg') 拿到 blob
+
+import WebView from 'android.webkit.WebView'
+import WebViewClient from 'android.webkit.WebViewClient'
+import WebChromeClient from 'android.webkit.WebChromeClient'
+import WebResourceRequest from 'android.webkit.WebResourceRequest'
+import WebResourceResponse from 'android.webkit.WebResourceResponse'
+import WebSettings from 'android.webkit.WebSettings'
+import MimeTypeMap from 'android.webkit.MimeTypeMap'
+import ValueCallback from 'android.webkit.ValueCallback'
+import JavascriptInterface from 'android.webkit.JavascriptInterface'
+import File from 'java.io.File'
+import FileInputStream from 'java.io.FileInputStream'
+import InputStream from 'java.io.InputStream'
+import Activity from 'android.app.Activity'
+import Intent from 'android.content.Intent'
+import Uri from 'android.net.Uri'
+import Bitmap from 'android.graphics.Bitmap'
+import ViewGroup from 'android.view.ViewGroup'
+import View from 'android.view.View'
+import Runnable from 'java.lang.Runnable'
+
+// UTSAndroid 是 app-android UTS 文件中的内置全局对象，无需显式 import
+
+// ═══════════════════════════════════════════════
+// 常量
+// ═══════════════════════════════════════════════
+
+const APP_RES_SCHEME = 'http://app-res/'
+const FILE_CHOOSER_REQUEST : Int = 10086
+
+// ═══════════════════════════════════════════════
+// 静态持有者 — 跨 Activity 重建存活
+// ═══════════════════════════════════════════════
+// Java static 字段在进程存活期间不会丢失（Activity 重建只重新加载模块 let 变量）
+
+class AppResHolder {
+	static webView : WebView | null = null
+	static messageHandler : ((action : string, jsonData : string) => void) | null = null
+	static pendingJs : Array<string> = []
+}
+
+// ═══════════════════════════════════════════════
+// 全局状态（模块级，仅用于非关键路径）
+// ═══════════════════════════════════════════════
+
+let fileUploadCallback : ValueCallback<Array<Uri>> | null = null
+
+// ═══════════════════════════════════════════════
+// AppResWebViewClient — 核心拦截
+// ═══════════════════════════════════════════════
+
+class AppResWebViewClient extends WebViewClient {
+	private userDataPath : string
+
+	constructor(userDataPath : string) {
+		super()
+		this.userDataPath = userDataPath
+	}
+
+	override shouldInterceptRequest(view : WebView, request : WebResourceRequest) : WebResourceResponse | null {
+		const url = request.getUrl().toString()
+
+		if (url.startsWith(APP_RES_SCHEME)) {
+			const response = this.resolveLocalResource(url)
+			if (response != null) return response
+		}
+
+		return super.shouldInterceptRequest(view, request)
+	}
+
+	override shouldOverrideUrlLoading(view : WebView, request : WebResourceRequest) : boolean {
+		return false
+	}
+
+	override onPageFinished(view : WebView, url : string) : void {
+		super.onPageFinished(view, url)
+		AppResHolder.webView = view
+		console.log('[AppResWebView] onPageFinished, AppResHolder.webView refreshed')
+		flushPendingJs()
+	}
+
+	private resolveLocalResource(url : string) : WebResourceResponse | null {
+		const relativePath = url.substring(APP_RES_SCHEME.length)
+		if (relativePath.length == 0) return null
+
+		// 防止路径穿越
+		const cleanPath = relativePath.replace('../', '').replace('..\\', '')
+		const localFile = new File(this.userDataPath, cleanPath)
+
+		if (!localFile.exists() || !localFile.isFile()) return null
+
+		return this.buildResponse(localFile)
+	}
+
+	private buildResponse(file : File) : WebResourceResponse {
+		const mimeType = this.guessMimeType(file.getName())
+		const headers = new Map<string, string>()
+		headers.set('Access-Control-Allow-Origin', '*')
+		headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+		headers.set('Access-Control-Allow-Headers', '*')
+		headers.set('Cache-Control', 'no-cache')
+
+		const stream = new FileInputStream(file) as InputStream
+		return new WebResourceResponse(mimeType, 'UTF-8', 200, 'OK', headers, stream)
+	}
+
+	private guessMimeType(fileName : string) : string {
+		let ext = ''
+		const dotIndex = fileName.lastIndexOf('.')
+		if (dotIndex >= 0) {
+			ext = fileName.substring(dotIndex + 1).toLowerCase()
+		}
+		if (ext.length == 0) return 'application/octet-stream'
+
+		const mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+		if (mime != null) return mime
+		return 'application/octet-stream'
+	}
+}
+
+// ═══════════════════════════════════════════════
+// AppResWebChromeClient — 处理文件选择器
+// ═══════════════════════════════════════════════
+
+class AppResWebChromeClient extends WebChromeClient {
+	constructor() {
+		super()
+	}
+}
+
+// ═══════════════════════════════════════════════
+// JS Bridge — H5 通过 window.AppResBridge 调用原生
+// ═══════════════════════════════════════════════
+
+class AppResJsBridge {
+	constructor() {}
+
+	@JavascriptInterface
+	postMessage(action : string, jsonData : string) : void {
+		console.log('[AppResBridge] received message, action:', action)
+		if (AppResHolder.messageHandler != null) {
+			AppResHolder.messageHandler!(action, jsonData)
+		} else {
+			console.error('[AppResBridge] messageHandler is null!')
+		}
+	}
+
+	@JavascriptInterface
+	getEnv() : string {
+		return '{"platform":"android","appResScheme":"http://app-res/"}'
+	}
+}
+
+// ═══════════════════════════════════════════════
+// 公开 API
+// ═══════════════════════════════════════════════
+
+/**
+ * 获取 uni.env.USER_DATA_PATH 对应的实际文件系统路径
+ * Android 上等同于 context.getExternalFilesDir(null)
+ */
+export function getUserDataPath() : string {
+	const context = UTSAndroid.getAppContext()
+	if (context == null) return ''
+	const externalDir = context.getExternalFilesDir(null)
+	if (externalDir == null) return ''
+	return externalDir.getAbsolutePath()
+}
+
+/**
+ * 创建一个配好的 WebView 实例
+ * - JS 开启、DOM Storage、混合内容允许
+ * - 安装 AppResWebViewClient（拦截 http://app-res/）
+ * - 安装 JS Bridge（window.AppResBridge）
+ */
+export function createAppResWebView(activity : Activity, userDataPath : string, onMessage : ((action : string, jsonData : string) => void) | null) : WebView {
+	AppResHolder.messageHandler = onMessage
+
+	const webView = new WebView(activity)
+	const settings = webView.getSettings()
+
+	// 基础配置
+	settings.setJavaScriptEnabled(true)
+	settings.setDomStorageEnabled(true)
+	settings.setAllowFileAccess(true)
+	settings.setAllowContentAccess(true)
+	settings.setLoadWithOverviewMode(true)
+	settings.setUseWideViewPort(true)
+	settings.setBuiltInZoomControls(false)
+	settings.setDisplayZoomControls(false)
+
+	// 混合内容（HTTPS 页面加载 HTTP 资源）
+	settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW)
+
+	// 媒体自动播放
+	settings.setMediaPlaybackRequiresUserGesture(false)
+
+	// 安装拦截 WebViewClient
+	webView.setWebViewClient(new AppResWebViewClient(userDataPath))
+
+	// 安装 WebChromeClient（处理 file chooser）
+	webView.setWebChromeClient(new AppResWebChromeClient())
+
+	// 注入 JS Bridge
+	const bridge = new AppResJsBridge()
+	webView.addJavascriptInterface(bridge, 'AppResBridge')
+
+	// 保存到静态持有者（跨 Activity 重建存活）
+	AppResHolder.webView = webView
+	console.log('[AppResWebView] createAppResWebView done, AppResHolder.webView set')
+
+	return webView
+}
+
+// ─── UI 线程 Runnable（用于 evalJS） ───
+
+class JsResultCallback implements ValueCallback<String> {
+	private tag : string
+	constructor(tag : string) {
+		this.tag = tag
+	}
+	override onReceiveValue(value : String) : void {
+		console.log('[AppResWebView]', this.tag, '=', value)
+	}
+}
+
+class EvalJsRunnable implements Runnable {
+	private webView : WebView
+	private jsCode : string
+
+	constructor(webView : WebView, jsCode : string) {
+		this.webView = webView
+		this.jsCode = jsCode
+	}
+
+	override run() : void {
+		console.log('[AppResWebView] EvalJsRunnable executing JS on UI thread')
+		this.webView.evaluateJavascript('typeof window.__onAppCallback', new JsResultCallback('typeof __onAppCallback'))
+		this.webView.evaluateJavascript(this.jsCode, null)
+	}
+}
+
+/**
+ * 向 WebView 注入并执行 JS 代码
+ */
+export function evalWebViewJS(webView : WebView, js : string) : void {
+	webView.post(new EvalJsRunnable(webView, js))
+}
+
+// ─── 从 View 树找回 WebView（模块重载后引用丢失时的兜底方案） ───
+
+function findWebView(view : View) : WebView | null {
+	if (view instanceof WebView) {
+		return view as WebView
+	}
+	if (view instanceof ViewGroup) {
+		const group = view as ViewGroup
+		const count = group.getChildCount()
+		for (let i : Int = 0; i < count; i++) {
+			const child = group.getChildAt(i)
+			if (child != null) {
+				const found = findWebView(child)
+				if (found != null) return found
+			}
+		}
+	}
+	return null
+}
+
+function recoverWebView() : WebView | null {
+	const activity = UTSAndroid.getUniActivity()
+	if (activity == null) return null
+	const decorView = activity.getWindow().getDecorView()
+	if (decorView == null) return null
+	const found = findWebView(decorView)
+	if (found != null) {
+		console.log('[AppResWebView] WebView recovered from view tree')
+		AppResHolder.webView = found
+	}
+	return found
+}
+
+// ─── 待执行 JS 队列（WebView 尚未就绪时缓存） ───
+
+/**
+ * 当 WebView 就绪后，执行所有排队的 JS
+ */
+function flushPendingJs() : void {
+	if (AppResHolder.webView == null) return
+	const wv = AppResHolder.webView!
+	const queue = AppResHolder.pendingJs
+	AppResHolder.pendingJs = []
+	for (let i : Int = 0; i < queue.length; i++) {
+		const js = queue[i]
+		console.log('[AppResWebView] flushing pending JS, length:', js.length)
+		wv.post(new EvalJsRunnable(wv, js))
+	}
+}
+
+/**
+ * 向当前 AppRes WebView 注入并执行 JS 代码
+ * 如果 WebView 尚未就绪（页面加载中），JS 会被缓存，onPageFinished 后自动执行
+ */
+export function evalAppResJS(js : string) : void {
+	// 优先用缓存的引用
+	if (AppResHolder.webView != null) {
+		console.log('[AppResWebView] evalAppResJS via AppResHolder.webView')
+		AppResHolder.webView!.post(new EvalJsRunnable(AppResHolder.webView!, js))
+		return
+	}
+
+	// 引用丢失（模块重载），从 View 树找回
+	const recovered = recoverWebView()
+	if (recovered != null) {
+		console.log('[AppResWebView] evalAppResJS via recovered WebView')
+		recovered!.post(new EvalJsRunnable(recovered!, js))
+		// 顺便 flush 队列中已有的 JS
+		flushPendingJs()
+		return
+	}
+
+	// 都找不到，先排队等 onPageFinished
+	console.log('[AppResWebView] evalAppResJS: webView not ready, queuing JS')
+	AppResHolder.pendingJs.push(js)
+}
+
+/**
+ * 处理 Activity 的 onActivityResult（文件选择器回调）
+ */
+export function handleWebViewActivityResult(requestCode : number, resultCode : number, data : Intent | null) : void {
+	if (requestCode != FILE_CHOOSER_REQUEST) return
+	if (fileUploadCallback == null) return
+
+	const callback = fileUploadCallback!
+	fileUploadCallback = null
+
+	if (resultCode == Activity.RESULT_OK && data != null) {
+		const dataString = data!.getDataString()
+		const clipData = data!.getClipData()
+
+		if (clipData != null) {
+			const count = clipData.getItemCount()
+			const results = new Array<Uri>()
+			for (let i : Int = 0; i < count; i++) {
+				const uri = clipData.getItemAt(i).getUri()
+				if (uri != null) {
+					results.push(uri)
+				}
+			}
+			callback.onReceiveValue(results)
+		} else if (dataString != null) {
+			callback.onReceiveValue([Uri.parse(dataString)])
+		} else {
+			callback.onReceiveValue(null)
+		}
+	} else {
+		callback.onReceiveValue(null)
+	}
+}
+
+export {
+	AppResWebViewOptions,
+	AppResMessageEvent,
+	AppResWebViewEvent,
+	AppResWebViewController
+} from '../interface.uts'

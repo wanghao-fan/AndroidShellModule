@@ -2,65 +2,83 @@
 	<view class="container">
 		<view class="header">
 			<text class="title">uni-app x WebView 通信测试 {{str}}</text>
-			<text class="tip">H5 可调用相册/相机，选图后回传给 H5 展示</text>
+			<text class="tip">H5 可调用相册/相机，选图后回传给 H5 展示 | app-res 本地资源拦截</text>
 		</view>
 		<view style="flex: 1;">
-			<web-view id="myWebView" :style="{width: '100%',height: '100%'}" :src="webviewSrc" @message="onMessage" @load="onLoad" class="webview"></web-view>
+			<app-res-webview
+				ref="myWebView"
+				:src="webviewSrc"
+				@message="onMessage"
+				class="webview"
+			></app-res-webview>
 		</view>
-		
 	</view>
 </template>
 
 <script setup lang="uts">
-	
-	const webviewSrc = ref('https://192.168.18.3:8088/#/webview-bridge-test')
-	
-	let webviewContext : WebViewContext | null = null
-	const currentInstance = getCurrentInstance()
+	import { evalAppResJS } from '@/uni_modules/app-res-webview'
+
+	const webviewSrc = ref('http://192.168.31.217:5173?time=1231456/')
+	let myWebView = ref<ComponentPublicInstance | null>(null)
 	let str = ref('init')
+
 	onReady(() => {
-		webviewContext = uni.createWebViewContext('myWebView', currentInstance!.proxy!)
 		str.value = 'onReady'
 	})
 
-	const onLoad = (e : UniWebViewLoadEvent) => {
-		console.log('webview loaded', e.detail.src)
-		str.value = 'onLoad'
-	}
-
+	// ─── 向 H5 发送回调 ───
 	const sendToH5 = (callbackId : string, payload : UTSJSONObject) => {
-		if (webviewContext == null) {
-			console.log('webviewContext is null')
-			return
-		}
 		const jsonStr = JSON.stringify(payload)
-		const js = `window.__onAppCallback && window.__onAppCallback('${callbackId}', ${jsonStr})`
-		webviewContext!.evalJS(js)
+		const js = "window.__onAppCallback && window.__onAppCallback('" + callbackId + "', " + jsonStr + ")"
+		console.log('[AppResWebView] sendToH5 JS:', js.substring(0, 100))
+		evalAppResJS(js)
+		console.log('[AppResWebView] sendToH5 evalAppResJS called')
 	}
 
-	const readFileAsBase64 = (filePath : string, callbackId : string) => {
-		uni.getFileSystemManager().readFile({
-			filePath: filePath,
-			encoding: 'base64',
-			success: (res : ReadFileSuccessResult) => {
-				const base64Data = res.data as string
-				const dataUrl = 'data:image/jpeg;base64,' + base64Data
-				const payload : UTSJSONObject = {}
-				payload['success'] = true
-				payload['dataUrl'] = dataUrl
-				payload['tempFilePath'] = filePath
-				sendToH5(callbackId, payload)
-			},
-			fail: (err : FileSystemManagerFail) => {
-				const payload : UTSJSONObject = {}
-				payload['success'] = false
-				payload['errMsg'] = err.errMsg
-				sendToH5(callbackId, payload)
-			}
+	// ─── 复制文件到 app-res 可访问目录，返回 http://app-res/ URL ───
+	const copyToAppRes = (filePath : string, callbackId : string) => {
+		// 从 file:///storage/.../1783134121295.jpg 提取文件名
+		const fileName = filePath.substring(filePath.lastIndexOf('/') + 1)
+		const destDir = uni.env.USER_DATA_PATH + '/tmp'
+		const destPath = destDir + '/' + fileName
+
+		console.log('[AppResWebView] copyToAppRes src:', filePath, 'dest:', destPath)
+
+		const onMkdirDone = () => {
+			uni.getFileSystemManager().copyFile({
+				srcPath: filePath,
+				destPath: destPath,
+				success: () => {
+					console.log('[AppResWebView] copyFile success:', destPath)
+					const appResUrl = 'http://app-res/tmp/' + fileName
+					const payload : UTSJSONObject = {}
+					payload['success'] = true
+					payload['appResUrl'] = appResUrl
+					payload['tempFilePath'] = filePath
+					sendToH5(callbackId, payload)
+				},
+				fail: (err : FileSystemManagerFail) => {
+					console.error('[AppResWebView] copyFile fail:', err.errMsg)
+					const payload : UTSJSONObject = {}
+					payload['success'] = false
+					payload['errMsg'] = err.errMsg
+					sendToH5(callbackId, payload)
+				}
+			})
+		}
+
+		// 确保 tmp 目录存在
+		uni.getFileSystemManager().mkdir({
+			dirPath: destDir,
+			recursive: true,
+			success: () => { onMkdirDone() },
+			fail: () => { onMkdirDone() }
 		})
 	}
 
+	// ─── 选择图片 ───
 	const handleChooseImage = (sourceType : string, callbackId : string) => {
+		console.log('[AppResWebView] handleChooseImage — will use copyToAppRes (NOT base64)')
 		const sourceArr : Array<string> = []
 		if (sourceType == 'camera') {
 			sourceArr.push('camera')
@@ -75,7 +93,7 @@
 			sourceType: sourceArr,
 			success: (res : ChooseImageSuccess) => {
 				const tempPath = res.tempFilePaths[0]
-				readFileAsBase64(tempPath, callbackId)
+				copyToAppRes(tempPath, callbackId)
 			},
 			fail: (err : ChooseImageFail) => {
 				const payload : UTSJSONObject = {}
@@ -86,29 +104,39 @@
 		})
 	}
 
-	const onMessage = (e : UniWebViewMessageEvent) => {
-		console.log('onMessage',e)
-		const dataArr = e.detail.data
-		for (let i = 0; i < dataArr.length; i++) {
-			const item = dataArr[i]
-			const action = item.getString('action')
-			const callbackId = item.getString('callbackId')
-			if (action == null || callbackId == null) {
-				continue
-			}
-			if (action == 'chooseImage') {
-				let sourceType = 'album'
-				const st = item.getString('sourceType')
+	// ─── 处理 H5 → App 消息（通过 JS Bridge 转发）───
+	const onMessage = (detail : UTSJSONObject) => {
+		console.log('[AppResWebView] onMessage', detail)
+		const action = detail.getString('action')
+		const rawStr = detail.getString('data')
+		if (action == null) return
+
+		let callbackId : string | null = null
+		let sourceType : string = 'album'
+
+		if (rawStr != null) {
+			try {
+				const dataObj = JSON.parse(rawStr) as UTSJSONObject
+				callbackId = dataObj.getString('callbackId')
+				const st = dataObj.getString('sourceType')
 				if (st != null) {
 					sourceType = st
 				}
-				handleChooseImage(sourceType, callbackId)
-			} else if (action == 'getEnv') {
-				const payload : UTSJSONObject = {}
-				payload['env'] = 'uni-app-x'
-				payload['platform'] = 'app'
-				sendToH5(callbackId, payload)
+			} catch (ex : Exception) {
+				console.error('[AppResWebView] JSON parse error', ex)
+				return
 			}
+		}
+
+		if (callbackId == null) return
+
+		if (action == 'chooseImage') {
+			handleChooseImage(sourceType, callbackId!)
+		} else if (action == 'getEnv') {
+			const payload : UTSJSONObject = {}
+			payload['env'] = 'uni-app-x'
+			payload['platform'] = 'app'
+			sendToH5(callbackId!, payload)
 		}
 	}
 </script>

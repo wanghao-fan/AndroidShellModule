@@ -1,0 +1,28 @@
+// utssdk/interface.uts — 跨平台接口声明
+
+export type AppResWebViewOptions = {
+	url : string
+	userDataPath ?: string
+}
+
+export type AppResMessageEvent = {
+	action : string
+	data : UTSJSONObject
+}
+
+export type AppResWebViewEvent = {
+	url : string
+	title ?: string
+	progress ?: number
+}
+
+export class AppResWebViewController {
+	loadUrl(url : string) : void {}
+	evalJS(js : string) : void {}
+	reload() : void {}
+	goBack() : void {}
+	goForward() : void {}
+	canGoBack() : boolean { return false }
+	canGoForward() : boolean { return false }
+	destroy() : void {}
+}
